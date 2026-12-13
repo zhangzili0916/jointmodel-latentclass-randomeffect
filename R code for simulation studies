@@ -1,0 +1,823 @@
+library(pracma)
+library(mvtnorm)
+library("copula")
+library(nleqslv)
+library(rootSolve)
+library("matrixcalc")
+library("JM")
+
+
+GaussianHermite <- function(r){
+  esp <- 3.0e-14
+  pim4 <- 1/sqrt(sqrt(pi)) 	
+  maxit <- 1000
+  
+  x <- w <- rep(0,r) 
+  m <- (r+1 - ((r+1)%%2))/2
+  p <- 2*r
+  q <- 2*r+1
+  
+  for(i in 1:m){
+    if(i==1) z <- sqrt(q) -1.85575*q^(-.1667)
+    if(i==2) z <- z-1.14^((.425)/z)
+    if(i==3) z <- 1.86*z - 0.86*x[1]
+    if(i==4) z <- 1.91*z - 0.91*x[2]
+    if(i!=1 & i!=2 & i!=3 & i!=4)  z <- 2*z - x[i-2]
+    
+    its <- 1
+    dif <- 1
+    while(its<maxit & dif>esp){
+      p1 <- pim4
+      p2 <- 0
+      for(j in 1:r){
+        p3 <- p2
+        p2 <- p1
+        p1 <- z*sqrt(2/j)*p2 - sqrt((j-1)/j)*p3
+      }
+      pp <- sqrt(p)*p2
+      z <- z - p1/pp
+      dif <- abs(p1/pp)
+      its <- its +1
+    }
+    
+    x[i] <- z
+    x[r+1-i] <- -z
+    w[i] <- 2/(pp^2)
+    w[r+1-i] <- w[i]
+  }
+  return(list(round(w,15),round(x,15)))
+}
+
+#Generate data for joint model 
+JointLat.YT.CSDA.sim=function(beta1,beta2.c1,beta2.c2,beta3.c1,beta3.c2,n,sigma.c1,sigma.c2,var.random,weipar.c1,weipar.c2,
+                              alpha.c1,alpha.c2,visit_error,mi,tmax,vist_prob)
+{
+  schedule=seq(0,tmax,length=mi)          #tmax is the scheduled maximum measurement time for longitudinal process
+  Data=NULL                               #extraS is the extra time for survival time after tmax
+  for(subj in 1:n)                        
+  {
+    vist_posi=c(1,rbinom((mi-1),1,vist_prob))>0
+    jit=runif((mi-1),min=-visit_error,max=visit_error)
+    timepoint=c(schedule[1],schedule[2:mi]+jit)[vist_posi]
+    ni=length(timepoint)
+    xi=rnorm(1)
+    Xi1=matrix(c(1,xi),ncol=2)
+    latci=rbinom(1,1,1/(1+exp(Xi1%*%beta1)))+1
+    Xi2=matrix(c(rep(1,ni),rep(xi,ni),timepoint),ncol=3)
+    Zi2=matrix(rep(1,ni),ncol=1)
+    Xi3=matrix(xi,ncol=1)
+    ceni=9+runif(1,1,3)
+    bi=rnorm(1)
+    U_Ti=runif(1)
+    if(latci==1) 
+    {
+      Yimean1=Xi2%*%beta2.c1+Zi2%*%bi
+      Yi=rmvnorm(1, mean = Yimean1, sigma = diag(sigma.c1^2,ni)) 
+      Ti=(-log(U_Ti)/(exp(Xi3%*%beta3.c1+alpha.c1*bi)))^(1/weipar.c1[1])/weipar.c1[2]
+    }
+    if(latci==2) 
+    {
+      Yimean2=Xi2%*%beta2.c2+Zi2%*%bi
+      Yi=rmvnorm(1, mean = Yimean2, sigma = diag(sigma.c2^2,ni)) 
+      Ti=(-log(U_Ti)/(exp(Xi3%*%beta3.c2+alpha.c2*bi)))^(1/weipar.c2[1])/weipar.c2[2]
+    }
+    Tiobs=min(Ti,ceni)
+    indi=as.numeric(Ti<=ceni)
+    dimyi=sum(timepoint<=Tiobs)
+    Yiobs=Yi[1:dimyi]
+    Datai=matrix(0,nrow=dimyi,ncol=10)
+    Datai[,1]=subj
+    Datai[,2]=Yiobs
+    Datai[,3]=timepoint[1:dimyi]
+    Datai[,4]=Ti 
+    Datai[,5]=ceni
+    Datai[,6]=Tiobs
+    Datai[,7]=indi
+    Datai[,8]=xi
+    Datai[,9]=bi
+    Datai[,10]=latci
+    Data=rbind(Data,Datai)
+  }
+  Data=data.frame(Data)
+  colnames(Data)=c('subject','resp','ti','surti','centi','obsti','indicator',"xi",
+                   'bi','class')
+  return(Data)
+}
+
+#log-likelihood by adaptive Gaussian quadrature 1 class
+ad.Gau.qua.loglik.cls1=function(theta,data,m)
+{
+  beta2=theta[1:3]
+  beta3=theta[4]
+  sigma=theta[5]
+  var.random=theta[6]
+  weipar=theta[7:8]
+  alpha=theta[9]
+  n=length(unique(data$subject))
+  a=gaussHermite(m)$x
+  w=gaussHermite(m)$w
+  wij=w/sqrt(pi)
+  ll=-1.0e40
+  if(sigma>0&weipar[1]>0&weipar[2]>0&var.random>0)
+  {
+    ll=0
+    for(sub in 1:n)
+    {
+      timepoint=data$ti[data$subject==sub]
+      ni=length(timepoint)
+      Xi2=matrix(c(rep(1,ni),data$xi[data$subject==sub],timepoint),ncol=3)
+      Zi2=matrix(rep(1,ni),ncol=1)
+      Xi3=unique(data$xi[data$subject==sub])
+      obsti=unique(data$obsti[data$subject==sub])
+      indi=unique(data$indicator[data$subject==sub])
+      V11=Zi2%*%var.random%*%t(Zi2)+sigma^2*diag(ni)
+      V22=var.random
+      V12=Zi2%*%var.random
+      V21=t(V12)
+      mubiconyi=V21%*%solve(V11)%*%(data$resp[data$subject==sub]-Xi2%*%beta2)
+      Sigmabiconyi=V22-V21%*%solve(V11)%*%V12
+      roti=eigen(Sigmabiconyi)$vector%*%diag(sqrt(eigen(Sigmabiconyi)$value),ncol=length(eigen(Sigmabiconyi)$value))
+      bij=sqrt(2)*roti%*%a+c(mubiconyi)
+      Sij=exp(-weipar[2]^weipar[1]*exp(Xi3*beta3+alpha*bij)*obsti^weipar[1])
+      hij=weipar[1]*weipar[2]^weipar[1]*obsti^(weipar[1]-1)*exp(Xi3*beta3+alpha*bij)
+      fij=hij*Sij
+      ftijcon=indi*fij+(1-indi)*Sij
+      posticondimean=sum(wij*ftijcon)
+      ll=ll+(dmvnorm(c(data$resp[data$subject==sub]-Xi2%*%beta2),mean=rep(0,ni),sigma=V11,log=T)+
+               log(posticondimean))
+    }
+  }
+  if(is.na(ll)) ll=-1.0e40
+  if(abs(ll)==Inf) ll=-1.0e40
+  return(-ll)
+}
+
+
+#log-likelihood by normal Gaussian quadrature 1 class
+Gau.qua.loglik.cls1=function(theta,data,m)
+{
+  beta2=theta[1:3]
+  beta3=theta[4]
+  sigma=theta[5]
+  var.random=theta[6]
+  weipar=theta[7:8]
+  alpha=theta[9]
+  n=length(unique(data$subject))
+  a=gaussHermite(m)$x
+  w=gaussHermite(m)$w
+  wij=w/sqrt(pi)
+  ll=-1.0e40
+  if(sigma>0&weipar[1]>0&weipar[2]>0&var.random>0)
+  {
+    ll=0
+    for(sub in 1:n)
+    {
+      timepoint=data$ti[data$subject==sub]
+      ni=length(timepoint)
+      Xi2=matrix(c(rep(1,ni),data$xi[data$subject==sub],timepoint),ncol=3)
+      Zi2=matrix(rep(1,ni),ncol=1)
+      Xi3=unique(data$xi[data$subject==sub])
+      obsti=unique(data$obsti[data$subject==sub])
+      indi=unique(data$indicator[data$subject==sub])
+      V22=var.random
+      roti=eigen(V22)$vector%*%diag(sqrt(eigen(V22)$value),ncol=length(eigen(V22)$value))
+      bij=sqrt(2)*roti%*%a
+      Sij=exp(-weipar[2]^weipar[1]*exp(Xi3*beta3+alpha*bij)*obsti^weipar[1])
+      hij=weipar[1]*weipar[2]^weipar[1]*obsti^(weipar[1]-1)*exp(Xi3*beta3+alpha*bij)
+      fij=hij*Sij
+      ftijcon=indi*fij+(1-indi)*Sij
+      fyijcon=0
+      for(j in 1:m)
+      {
+        fyijcon[j]=dmvnorm((matrix(rep(data$resp[data$subject==sub]-Xi2%*%beta2,m),ncol=m)-Zi2%*%bij)[,j],
+                      mean=rep(0,ni),sigma=sigma^2*diag(ni))
+      }
+      ll=ll+log(sum(wij*ftijcon*fyijcon))
+    }
+  }
+  if(is.na(ll)) ll=-1.0e40
+  if(abs(ll)==Inf) ll=-1.0e40
+  return(-ll)
+}
+
+
+#log-likelihood by adaptive Gaussian quadrature 2 class
+ad.Gau.qua.loglik.cls2=function(theta,data,m)
+{
+  beta1=theta[1:2]
+  beta2.c1=theta[3:5]
+  beta2.c2=theta[6:8]
+  beta3.c1=theta[9]
+  beta3.c2=theta[10]
+  sigma.c1=theta[11]
+  sigma.c2=theta[12]
+  var.random.c1=theta[13]
+  var.random.c2=theta[14]
+  weipar.c1=theta[15:16]
+  weipar.c2=theta[17:18]
+  alpha.c1=theta[19]
+  alpha.c2=theta[20]
+  n=length(unique(data$subject))
+  a=GaussianHermite(m)[[2]]
+  w=GaussianHermite(m)[[1]]
+  wij=w/sqrt(pi)
+  ll=-1.0e40
+  if(sigma.c1>0&sigma.c2>0&weipar.c1[1]>0&weipar.c1[2]>0&weipar.c2[1]>0&weipar.c2[2]>0&var.random.c1>0&var.random.c2>0)
+  {
+    ll=0
+    for(sub in 1:n)
+    {
+      timepoint=data$ti[data$subject==sub]
+      ni=length(timepoint)
+      Xi1=matrix(c(1,unique(data$xi[data$subject==sub])),ncol=2)
+      Xi2=matrix(c(rep(1,ni),data$xi[data$subject==sub],timepoint),ncol=3)
+      Zi2=matrix(rep(1,ni),ncol=1)
+      Xi3=unique(data$xi[data$subject==sub])
+      obsti=unique(data$obsti[data$subject==sub])
+      indi=unique(data$indicator[data$subject==sub])
+      prob.cls2=1/(1+exp(Xi1%*%beta1))
+      prob.cls1=1-prob.cls2
+      
+      #class 1 likelihood
+      V11.c1=Zi2%*%var.random.c1%*%t(Zi2)+sigma.c1^2*diag(ni)
+      V22.c1=var.random.c1
+      V12.c1=Zi2%*%var.random.c1
+      V21.c1=t(V12.c1)
+      mubiconyi.c1=V21.c1%*%solve(V11.c1)%*%(data$resp[data$subject==sub]-Xi2%*%beta2.c1)
+      Sigmabiconyi.c1=V22.c1-V21.c1%*%solve(V11.c1)%*%V12.c1
+      roti.c1=eigen(Sigmabiconyi.c1)$vector%*%diag(sqrt(eigen(Sigmabiconyi.c1)$value),ncol=length(eigen(Sigmabiconyi.c1)$value))
+      bij.c1=sqrt(2)*roti.c1%*%a+c(mubiconyi.c1)
+      Sij.c1=exp(-weipar.c1[2]^weipar.c1[1]*exp(Xi3*beta3.c1+alpha.c1*bij.c1)*obsti^weipar.c1[1])
+      hij.c1=weipar.c1[1]*weipar.c1[2]^weipar.c1[1]*obsti^(weipar.c1[1]-1)*exp(Xi3*beta3.c1+alpha.c1*bij.c1)
+      fij.c1=hij.c1*Sij.c1
+      ftijcon.c1=indi*fij.c1+(1-indi)*Sij.c1
+      posticondimean.c1=sum(wij*ftijcon.c1)
+      Li.c1=prob.cls1*(dmvnorm(c(data$resp[data$subject==sub]-Xi2%*%beta2.c1),mean=rep(0,ni),sigma=V11.c1)*posticondimean.c1)
+      
+      #class 2 likelihood
+      V11.c2=Zi2%*%var.random.c2%*%t(Zi2)+sigma.c2^2*diag(ni)
+      V22.c2=var.random.c2
+      V12.c2=Zi2%*%var.random.c2
+      V21.c2=t(V12.c2)
+      mubiconyi.c2=V21.c2%*%solve(V11.c2)%*%(data$resp[data$subject==sub]-Xi2%*%beta2.c2)
+      Sigmabiconyi.c2=V22.c2-V21.c2%*%solve(V11.c2)%*%V12.c2
+      roti.c2=eigen(Sigmabiconyi.c2)$vector%*%diag(sqrt(eigen(Sigmabiconyi.c2)$value),ncol=length(eigen(Sigmabiconyi.c2)$value))
+      bij.c2=sqrt(2)*roti.c2%*%a+c(mubiconyi.c2)
+      Sij.c2=exp(-weipar.c2[2]^weipar.c2[1]*exp(Xi3*beta3.c2+alpha.c2*bij.c2)*obsti^weipar.c2[1])
+      hij.c2=weipar.c2[1]*weipar.c2[2]^weipar.c2[1]*obsti^(weipar.c2[1]-1)*exp(Xi3*beta3.c2+alpha.c2*bij.c2)
+      fij.c2=hij.c2*Sij.c2
+      ftijcon.c2=indi*fij.c2+(1-indi)*Sij.c2
+      posticondimean.c2=sum(wij*ftijcon.c2)
+      Li.c2=prob.cls2*(dmvnorm(c(data$resp[data$subject==sub]-Xi2%*%beta2.c2),mean=rep(0,ni),sigma=V11.c2)*posticondimean.c2)
+     
+       #overall likelihood
+      ll=ll+log(Li.c1+Li.c2)
+      }
+  }
+  if(is.na(ll)) ll=-1.0e40
+  if(abs(ll)==Inf) ll=-1.0e40
+  return(-ll)
+}
+
+
+#log-likelihood by normal Gaussian quadrature 2 class
+Gau.qua.loglik.cls2=function(theta,data,m)
+{
+  beta1=theta[1:2]
+  beta2.c1=theta[3:5]
+  beta2.c2=theta[6:8]
+  beta3.c1=theta[9]
+  beta3.c2=theta[10]
+  sigma.c1=theta[11]
+  sigma.c2=theta[12]
+  var.random.c1=theta[13]
+  var.random.c2=theta[14]
+  weipar.c1=theta[15:16]
+  weipar.c2=theta[17:18]
+  alpha.c1=theta[19]
+  alpha.c2=theta[20]
+  n=length(unique(data$subject))
+  a=gaussHermite(m)$x
+  w=gaussHermite(m)$w
+  wij=w/sqrt(pi)
+  ll=-1.0e40
+  if(sigma.c1>0&sigma.c2>0&weipar.c1[1]>0&weipar.c1[2]>0&weipar.c2[1]>0&weipar.c2[2]>0&var.random.c1>0&var.random.c2>0)
+  {
+    ll=0
+    for(sub in 1:n)
+    {
+      timepoint=data$ti[data$subject==sub]
+      ni=length(timepoint)
+      Xi1=matrix(c(1,unique(data$xi[data$subject==sub])),ncol=2)
+      Xi2=matrix(c(rep(1,ni),data$xi[data$subject==sub],timepoint),ncol=3)
+      Zi2=matrix(rep(1,ni),ncol=1)
+      Xi3=unique(data$xi[data$subject==sub])
+      obsti=unique(data$obsti[data$subject==sub])
+      indi=unique(data$indicator[data$subject==sub])
+      prob.cls2=1/(1+exp(Xi1%*%beta1))
+      prob.cls1=1-prob.cls2
+      V22.c1=var.random.c1
+      roti.c1=eigen(V22.c1)$vector%*%diag(sqrt(eigen(V22.c1)$value),ncol=length(eigen(V22.c1)$value))
+      bij.c1=sqrt(2)*roti.c1%*%a
+      Sij.c1=exp(-weipar.c1[2]^weipar.c1[1]*exp(Xi3*beta3.c1+alpha.c1*bij.c1)*obsti^weipar.c1[1])
+      hij.c1=weipar.c1[1]*weipar.c1[2]^weipar.c1[1]*obsti^(weipar.c1[1]-1)*exp(Xi3*beta3.c1+alpha.c1*bij.c1)
+      fij.c1=hij.c1*Sij.c1
+      ftijcon.c1=indi*fij.c1+(1-indi)*Sij.c1
+      fyijcon.c1=0
+      for(j in 1:m)
+      {
+        fyijcon.c1[j]=dmvnorm((matrix(rep(data$resp[data$subject==sub]-Xi2%*%beta2.c1,m),ncol=m)-Zi2%*%bij.c1)[,j],
+                           mean=rep(0,ni),sigma=sigma.c1^2*diag(ni))
+      }
+      Li.c1=prob.cls1*sum(wij*ftijcon.c1*fyijcon.c1)
+      V22.c2=var.random.c2
+      roti.c2=eigen(V22.c2)$vector%*%diag(sqrt(eigen(V22.c2)$value),ncol=length(eigen(V22.c2)$value))
+      bij.c2=sqrt(2)*roti.c2%*%a
+      Sij.c2=exp(-weipar.c2[2]^weipar.c2[1]*exp(Xi3*beta3.c2+alpha.c2*bij.c2)*obsti^weipar.c2[1])
+      hij.c2=weipar.c2[1]*weipar.c2[2]^weipar.c2[1]*obsti^(weipar.c2[1]-1)*exp(Xi3*beta3.c2+alpha.c2*bij.c2)
+      fij.c2=hij.c2*Sij.c2
+      ftijcon.c2=indi*fij.c2+(1-indi)*Sij.c2
+      fyijcon.c2=0
+      for(j in 1:m)
+      {
+        fyijcon.c2[j]=dmvnorm((matrix(rep(data$resp[data$subject==sub]-Xi2%*%beta2.c2,m),ncol=m)-Zi2%*%bij.c2)[,j],
+                              mean=rep(0,ni),sigma=sigma.c2^2*diag(ni))
+      }
+      Li.c2=prob.cls2*sum(wij*ftijcon.c2*fyijcon.c2)
+      ll=ll+log(Li.c1+Li.c2)
+    }
+  }
+  if(is.na(ll)) ll=-1.0e40
+  if(abs(ll)==Inf) ll=-1.0e40
+  return(-ll)
+}
+
+
+#log-likelihood by adaptive Gaussian quadrature 3 class
+ad.Gau.qua.loglik.cls3=function(theta,data,m)
+{
+  beta1.c1=theta[1:2]
+  beta1.c2=theta[3:4]
+  beta2.c1=theta[5:7]
+  beta2.c2=theta[8:10]
+  beta2.c3=theta[11:13]
+  beta3.c1=theta[14]
+  beta3.c2=theta[15]
+  beta3.c3=theta[16]
+  sigma.c1=theta[17]
+  sigma.c2=theta[18]
+  sigma.c3=theta[19]
+  var.random.c1=theta[20]
+  var.random.c2=theta[21]
+  var.random.c3=theta[22]
+  weipar.c1=theta[23:24]
+  weipar.c2=theta[25:26]
+  weipar.c3=theta[27:28]
+  alpha.c1=theta[29]
+  alpha.c2=theta[30]
+  alpha.c3=theta[31]
+  n=length(unique(data$subject))
+  a=gaussHermite(m)$x
+  w=gaussHermite(m)$w
+  wij=w/sqrt(pi)
+  ll=-1.0e40
+  if(sigma.c1>0&sigma.c2>0&sigma.c3>0&weipar.c1[1]>0&weipar.c1[2]>0&weipar.c2[1]>0&weipar.c2[2]>0&weipar.c3[1]>0&weipar.c3[2]>0&
+     var.random.c1>0&var.random.c2>0&var.random.c3>0)
+  {
+    ll=0
+    for(sub in 1:n)
+    {
+      timepoint=data$ti[data$subject==sub]
+      ni=length(timepoint)
+      Xi1=matrix(c(1,unique(data$xi[data$subject==sub])),ncol=2)
+      Xi2=matrix(c(rep(1,ni),data$xi[data$subject==sub],timepoint),ncol=3)
+      Zi2=matrix(rep(1,ni),ncol=1)
+      Xi3=unique(data$xi[data$subject==sub])
+      obsti=unique(data$obsti[data$subject==sub])
+      indi=unique(data$indicator[data$subject==sub])
+      prob.cls3=1/(1+exp(Xi1%*%beta1.c1)+exp(Xi1%*%beta1.c2))
+      prob.cls2=exp(Xi1%*%beta1.c2)/(1+exp(Xi1%*%beta1.c1)+exp(Xi1%*%beta1.c2))
+      prob.cls1=1-prob.cls3-prob.cls2
+      V11.c1=Zi2%*%var.random.c1%*%t(Zi2)+sigma.c1^2*diag(ni)
+      V22.c1=var.random.c1
+      V12.c1=Zi2%*%var.random.c1
+      V21.c1=t(V12.c1)
+      mubiconyi.c1=V21.c1%*%solve(V11.c1)%*%(data$resp[data$subject==sub]-Xi2%*%beta2.c1)
+      Sigmabiconyi.c1=V22.c1-V21.c1%*%solve(V11.c1)%*%V12.c1
+      roti.c1=eigen(Sigmabiconyi.c1)$vector%*%diag(sqrt(eigen(Sigmabiconyi.c1)$value),ncol=length(eigen(Sigmabiconyi.c1)$value))
+      bij.c1=sqrt(2)*roti.c1%*%a+c(mubiconyi.c1)
+      Sij.c1=exp(-weipar.c1[2]^weipar.c1[1]*exp(Xi3*beta3.c1+alpha.c1*bij.c1)*obsti^weipar.c1[1])
+      hij.c1=weipar.c1[1]*weipar.c1[2]^weipar.c1[1]*obsti^(weipar.c1[1]-1)*exp(Xi3*beta3.c1+alpha.c1*bij.c1)
+      fij.c1=hij.c1*Sij.c1
+      ftijcon.c1=indi*fij.c1+(1-indi)*Sij.c1
+      posticondimean.c1=sum(wij*ftijcon.c1)
+      Li.c1=prob.cls1*(dmvnorm(c(data$resp[data$subject==sub]-Xi2%*%beta2.c1),mean=rep(0,ni),sigma=V11.c1)*posticondimean.c1)
+      V11.c2=Zi2%*%var.random.c2%*%t(Zi2)+sigma.c2^2*diag(ni)
+      V22.c2=var.random.c2
+      V12.c2=Zi2%*%var.random.c2
+      V21.c2=t(V12.c2)
+      mubiconyi.c2=V21.c2%*%solve(V11.c2)%*%(data$resp[data$subject==sub]-Xi2%*%beta2.c2)
+      Sigmabiconyi.c2=V22.c2-V21.c2%*%solve(V11.c2)%*%V12.c2
+      roti.c2=eigen(Sigmabiconyi.c2)$vector%*%diag(sqrt(eigen(Sigmabiconyi.c2)$value),ncol=length(eigen(Sigmabiconyi.c2)$value))
+      bij.c2=sqrt(2)*roti.c2%*%a+c(mubiconyi.c2)
+      Sij.c2=exp(-weipar.c2[2]^weipar.c2[1]*exp(Xi3*beta3.c2+alpha.c2*bij.c2)*obsti^weipar.c2[1])
+      hij.c2=weipar.c2[1]*weipar.c2[2]^weipar.c2[1]*obsti^(weipar.c2[1]-1)*exp(Xi3*beta3.c2+alpha.c2*bij.c2)
+      fij.c2=hij.c2*Sij.c2
+      ftijcon.c2=indi*fij.c2+(1-indi)*Sij.c2
+      posticondimean.c2=sum(wij*ftijcon.c2)
+      Li.c2=prob.cls2*(dmvnorm(c(data$resp[data$subject==sub]-Xi2%*%beta2.c2),mean=rep(0,ni),sigma=V11.c2)*posticondimean.c2)
+      V11.c3=Zi2%*%var.random.c3%*%t(Zi2)+sigma.c3^2*diag(ni)
+      V22.c3=var.random.c3
+      V12.c3=Zi2%*%var.random.c3
+      V21.c3=t(V12.c3)
+      mubiconyi.c3=V21.c3%*%solve(V11.c3)%*%(data$resp[data$subject==sub]-Xi2%*%beta2.c3)
+      Sigmabiconyi.c3=V22.c3-V21.c3%*%solve(V11.c3)%*%V12.c3
+      roti.c3=eigen(Sigmabiconyi.c3)$vector%*%diag(sqrt(eigen(Sigmabiconyi.c3)$value),ncol=length(eigen(Sigmabiconyi.c3)$value))
+      bij.c3=sqrt(2)*roti.c3%*%a+c(mubiconyi.c3)
+      Sij.c3=exp(-weipar.c3[2]^weipar.c3[1]*exp(Xi3*beta3.c3+alpha.c3*bij.c3)*obsti^weipar.c3[1])
+      hij.c3=weipar.c3[1]*weipar.c3[2]^weipar.c3[1]*obsti^(weipar.c3[1]-1)*exp(Xi3*beta3.c3+alpha.c3*bij.c3)
+      fij.c3=hij.c3*Sij.c3
+      ftijcon.c3=indi*fij.c3+(1-indi)*Sij.c3
+      posticondimean.c3=sum(wij*ftijcon.c3)
+      Li.c3=prob.cls3*(dmvnorm(c(data$resp[data$subject==sub]-Xi2%*%beta2.c3),mean=rep(0,ni),sigma=V11.c3)*posticondimean.c3)
+      ll=ll+log(Li.c1+Li.c2+Li.c3)
+    }
+  }
+  if(is.na(ll)) ll=-1.0e40
+  if(abs(ll)==Inf) ll=-1.0e40
+  return(-ll)
+}
+
+
+#log-likelihood by normal Gaussian quadrature 3 class
+Gau.qua.loglik.cls3=function(theta,data,m)
+{
+  beta1.c1=theta[1:2]
+  beta1.c2=theta[3:4]
+  beta2.c1=theta[5:7]
+  beta2.c2=theta[8:10]
+  beta2.c3=theta[11:13]
+  beta3.c1=theta[14]
+  beta3.c2=theta[15]
+  beta3.c3=theta[16]
+  sigma.c1=theta[17]
+  sigma.c2=theta[18]
+  sigma.c3=theta[19]
+  var.random.c1=theta[20]
+  var.random.c2=theta[21]
+  var.random.c3=theta[22]
+  weipar.c1=theta[23:24]
+  weipar.c2=theta[25:26]
+  weipar.c3=theta[27:28]
+  alpha.c1=theta[29]
+  alpha.c2=theta[30]
+  alpha.c3=theta[31]
+  n=length(unique(data$subject))
+  a=gaussHermite(m)$x
+  w=gaussHermite(m)$w
+  wij=w/sqrt(pi)
+  ll=-1.0e40
+  if(sigma.c1>0&sigma.c2>0&sigma.c3>0&weipar.c1[1]>0&weipar.c1[2]>0&weipar.c2[1]>0&weipar.c2[2]>0&weipar.c3[1]>0&weipar.c3[2]>0&
+     var.random.c1>0&var.random.c2>0&var.random.c3>0)
+  {
+    ll=0
+    for(sub in 1:n)
+    {
+      timepoint=data$ti[data$subject==sub]
+      ni=length(timepoint)
+      Xi1=matrix(c(1,unique(data$xi[data$subject==sub])),ncol=2)
+      Xi2=matrix(c(rep(1,ni),data$xi[data$subject==sub],timepoint),ncol=3)
+      Zi2=matrix(rep(1,ni),ncol=1)
+      Xi3=unique(data$xi[data$subject==sub])
+      obsti=unique(data$obsti[data$subject==sub])
+      indi=unique(data$indicator[data$subject==sub])
+      prob.cls3=1/(1+exp(Xi1%*%beta1.c1)+exp(Xi1%*%beta1.c2))
+      prob.cls2=exp(Xi1%*%beta1.c2)/(1+exp(Xi1%*%beta1.c1)+exp(Xi1%*%beta1.c2))
+      prob.cls1=1-prob.cls3-prob.cls2
+      V22.c1=var.random.c1
+      roti.c1=eigen(V22.c1)$vector%*%diag(sqrt(eigen(V22.c1)$value),ncol=length(eigen(V22.c1)$value))
+      bij.c1=sqrt(2)*roti.c1%*%a
+      Sij.c1=exp(-weipar.c1[2]^weipar.c1[1]*exp(Xi3*beta3.c1+alpha.c1*bij.c1)*obsti^weipar.c1[1])
+      hij.c1=weipar.c1[1]*weipar.c1[2]^weipar.c1[1]*obsti^(weipar.c1[1]-1)*exp(Xi3*beta3.c1+alpha.c1*bij.c1)
+      fij.c1=hij.c1*Sij.c1
+      ftijcon.c1=indi*fij.c1+(1-indi)*Sij.c1
+      fyijcon.c1=0
+      for(j in 1:m)
+      {
+        fyijcon.c1[j]=dmvnorm((matrix(rep(data$resp[data$subject==sub]-Xi2%*%beta2.c1,m),ncol=m)-Zi2%*%bij.c1)[,j],
+                              mean=rep(0,ni),sigma=sigma.c1^2*diag(ni))
+      }
+      Li.c1=prob.cls1*sum(wij*ftijcon.c1*fyijcon.c1)
+      V22.c2=var.random.c2
+      roti.c2=eigen(V22.c2)$vector%*%diag(sqrt(eigen(V22.c2)$value),ncol=length(eigen(V22.c2)$value))
+      bij.c2=sqrt(2)*roti.c2%*%a
+      Sij.c2=exp(-weipar.c2[2]^weipar.c2[1]*exp(Xi3*beta3.c2+alpha.c2*bij.c2)*obsti^weipar.c2[1])
+      hij.c2=weipar.c2[1]*weipar.c2[2]^weipar.c2[1]*obsti^(weipar.c2[1]-1)*exp(Xi3*beta3.c2+alpha.c2*bij.c2)
+      fij.c2=hij.c2*Sij.c2
+      ftijcon.c2=indi*fij.c2+(1-indi)*Sij.c2
+      fyijcon.c2=0
+      for(j in 1:m)
+      {
+        fyijcon.c2[j]=dmvnorm((matrix(rep(data$resp[data$subject==sub]-Xi2%*%beta2.c2,m),ncol=m)-Zi2%*%bij.c2)[,j],
+                              mean=rep(0,ni),sigma=sigma.c2^2*diag(ni))
+      }
+      Li.c2=prob.cls2*sum(wij*ftijcon.c2*fyijcon.c2)
+      V22.c3=var.random.c3
+      roti.c3=eigen(V22.c3)$vector%*%diag(sqrt(eigen(V22.c3)$value),ncol=length(eigen(V22.c3)$value))
+      bij.c3=sqrt(2)*roti.c3%*%a
+      Sij.c3=exp(-weipar.c3[2]^weipar.c3[1]*exp(Xi3*beta3.c3+alpha.c3*bij.c3)*obsti^weipar.c3[1])
+      hij.c3=weipar.c3[1]*weipar.c3[2]^weipar.c3[1]*obsti^(weipar.c3[1]-1)*exp(Xi3*beta3.c3+alpha.c3*bij.c3)
+      fij.c3=hij.c3*Sij.c3
+      ftijcon.c3=indi*fij.c3+(1-indi)*Sij.c3
+      fyijcon.c3=0
+      for(j in 1:m)
+      {
+        fyijcon.c3[j]=dmvnorm((matrix(rep(data$resp[data$subject==sub]-Xi2%*%beta2.c3,m),ncol=m)-Zi2%*%bij.c3)[,j],
+                              mean=rep(0,ni),sigma=sigma.c3^2*diag(ni))
+      }
+      Li.c3=prob.cls3*sum(wij*ftijcon.c3*fyijcon.c3)
+      ll=ll+log(Li.c1+Li.c2+Li.c3)
+    }
+  }
+  if(is.na(ll)) ll=-1.0e40
+  if(abs(ll)==Inf) ll=-1.0e40
+  return(-ll)
+}
+
+#Maximising the log-likelihood by nlm adaptive Gaussian quadrature
+ad.Gau.Est.JointLat.nlm=function(initpara,truepara,N,Jointdata,m,cls.num)
+{
+  paranum=length(truepara)
+  gradmatrix=matrix(0,nrow=N,ncol=paranum)
+  estmatrix=matrix(0,nrow=N,ncol=paranum)
+  sdmatrix=matrix(0,nrow=N,ncol=paranum)
+  samplestmatrix=matrix(0,nrow=1,ncol=paranum)
+  biasmatrix=matrix(0,nrow=N,ncol=paranum)
+  RMSEmatrix=matrix(0,nrow=1,ncol=paranum)
+  CPmatrix=matrix(0,nrow=N,ncol=paranum)
+  ECPmatrix=matrix(0,nrow=N,ncol=paranum)
+  i=0;k=1;logliki=0;datasetid=NULL;iter=0;parcov=NULL;code=0;timek=0
+  if(cls.num==1)
+  {
+  colnames(gradmatrix)=c("gbeta21","gbeta22","gbeta23", "gbeta3", "gsigma", "gvar.random","gweipar1","gweipar2","galpha")
+  colnames(estmatrix)=c("beta21","beta22","beta23", "beta3", "sigma", "var.random","weipar1","weipar2","alpha")
+  colnames(sdmatrix)=c("sdbeta21","sdbeta22","sdbeta23", "sdbeta3", "sdsigma","sdvar.random","sdweipar1","sdweipar2","sdalpha")
+  colnames(samplestmatrix)=c("ssdbeta21","ssdbeta22","ssdbeta23","ssdbeta3","ssdsigma","ssdvar.random",
+                             "ssdweipar1","ssdweipar2","ssdalpha")
+  colnames(biasmatrix)=c("bbeta21","bbeta22","bbeta23", "bbeta3", "bsigma", "bvar.random","bweipar1","bweipar2","balpha")
+  colnames(RMSEmatrix)=c("rmbeta21","rmbeta22","rmbeta23", "rmbeta3", "rmsigma","rmvar.random","rmweipar1","rmweipar2","rmalpha")
+  colnames(CPmatrix)=c("cpbeta21","cpbeta22","cpbeta23", "cpbeta3", "cpsigma", "cpvar.random","cpweipar1","cpweipar2","cpalpha")
+  colnames(ECPmatrix)=c("ecpbeta21","ecpbeta22","ecpbeta23", "ecpbeta3", "ecpsigma", "ecpvar.random","ecpweipar1","ecpweipar2",
+                        "ecpalpha")
+  }
+  if(cls.num==2)
+  {
+    colnames(gradmatrix)=c("gbeta11","gbeta12","gbeta21.c1","gbeta22.c1","gbeta23.c1", "gbeta21.c2","gbeta22.c2","gbeta23.c2",
+                           "gbeta3.c1","gbeta3.c2","gsigma.c1","gsigma.c2","gvar.random.c1","gvar.random.c2",
+                           "gweipar1.c1","gweipar2.c1","gweipar1.c2","gweipar2.c2","galpha.c1","galpha.c2")
+    colnames(estmatrix)=c("beta11","beta12","beta21.c1","beta22.c1","beta23.c1", "beta21.c2","beta22.c2","beta23.c2",
+                          "beta3.c1","beta3.c2","sigma.c1","sigma.c2","var.random.c1","var.random.c2",
+                          "weipar1.c1","weipar2.c1","weipar1.c2","weipar2.c2","alpha.c1","alpha.c2")
+    colnames(sdmatrix)=c("sdbeta11","sdbeta12","sdbeta21.c1","sdbeta22.c1","sdbeta23.c1", "sdbeta21.c2","sdbeta22.c2","sdbeta23.c2",
+                         "sdbeta3.c1","sdbeta3.c2","sdsigma.c1","sdsigma.c2","sdvar.random.c1","sdvar.random.c2",
+                         "sdweipar1.c1","sdweipar2.c1","sdweipar1.c2","sdweipar2.c2","sdalpha.c1","sdalpha.c2")
+    colnames(samplestmatrix)=c("ssdbeta11","ssdbeta12","ssdbeta21.c1","ssdbeta22.c1","ssdbeta23.c1", "ssdbeta21.c2","ssdbeta22.c2","ssdbeta23.c2",
+                               "ssdbeta3.c1","ssdbeta3.c2","ssdsigma.c1","ssdsigma.c2","ssdvar.random.c1","ssdvar.random.c2",
+                               "ssdweipar1.c1","ssdweipar2.c1","ssdweipar1.c2","ssdweipar2.c2","ssdalpha.c1","ssdalpha.c2")
+    colnames(biasmatrix)=c("bbeta11","bbeta12","bbeta21.c1","bbeta22.c1","bbeta23.c1", "bbeta21.c2","bbeta22.c2","bbeta23.c2",
+                           "bbeta3.c1","bbeta3.c2","bsigma.c1","bsigma.c2","bvar.random.c1","bvar.random.c2",
+                           "bweipar1.c1","bweipar2.c1","bweipar1.c2","bweipar2.c2","balpha.c1","balpha.c2")
+    colnames(RMSEmatrix)=c("rmbeta11","rmbeta12","rmbeta21.c1","rmbeta22.c1","rmbeta23.c1", "rmbeta21.c2","rmbeta22.c2","rmbeta23.c2",
+                           "rmbeta3.c1","rmbeta3.c2","rmsigma.c1","rmsigma.c2","rmvar.random.c1","rmvar.random.c2",
+                           "rmweipar1.c1","rmweipar2.c1","rmweipar1.c2","rmweipar2.c2","rmalpha.c1","rmalpha.c2")
+    colnames(CPmatrix)=c("cpbeta11","cpbeta12","cpbeta21.c1","cpbeta22.c1","cpbeta23.c1", "cpbeta21.c2","cpbeta22.c2","cpbeta23.c2",
+                         "cpbeta3.c1","cpbeta3.c2","cpsigma.c1","cpsigma.c2","cpvar.random.c1","cpvar.random.c2",
+                         "cpweipar1.c1","cpweipar2.c1","cpweipar1.c2","cpweipar2.c2","cpalpha.c1","cpalpha.c2")
+    colnames(ECPmatrix)=c("ecpbeta11","ecpbeta12","ecpbeta21.c1","ecpbeta22.c1","ecpbeta23.c1", "ecpbeta21.c2","ecpbeta22.c2","ecpbeta23.c2",
+                          "ecpbeta3.c1","ecpbeta3.c2","ecpsigma.c1","ecpsigma.c2","ecpvar.random.c1","ecpvar.random.c2",
+                          "ecpweipar1.c1","ecpweipar2.c1","ecpweipar1.c2","ecpweipar2.c2","ecpalpha.c1","ecpalpha.c2")
+  }
+  if(cls.num==3)
+  {
+    colnames(gradmatrix)=c("gbeta11.c1","gbeta12.c1","gbeta11.c2","gbeta12.c2","gbeta21.c1","gbeta22.c1","gbeta23.c1", "gbeta21.c2","gbeta22.c2","gbeta23.c2",
+                           "gbeta21.c3","gbeta22.c3","gbeta23.c3","gbeta3.c1","gbeta3.c2","gbeta3.c3","gsigma.c1","gsigma.c2","gsigma.c3",
+                           "gvar.random.c1","gvar.random.c2","gvar.random.c3","gweipar1.c1","gweipar2.c1",
+                           "gweipar1.c2","gweipar2.c2","gweipar1.c3","gweipar2.c3","galpha.c1","galpha.c2","galpha.c3")
+    colnames(estmatrix)=c("beta11.c1","beta12.c1","beta11.c2","beta12.c2","beta21.c1","beta22.c1","beta23.c1", 
+                          "beta21.c2","beta22.c2","beta23.c2","beta21.c3","beta22.c3","beta23.c3",
+                          "beta3.c1","beta3.c2","beta3.c3","sigma.c1","sigma.c2","sigma.c3","var.random.c1","var.random.c2","var.random.c3",
+                          "weipar1.c1","weipar2.c1","weipar1.c2","weipar2.c2","weipar1.c3","weipar2.c3","alpha.c1","alpha.c2","alpha.c3")
+    colnames(sdmatrix)=c("sdbeta11.c1","sdbeta12.c1","sdbeta11.c2","sdbeta12.c2","sdbeta21.c1","sdbeta22.c1","sdbeta23.c1", 
+                         "sdbeta21.c2","sdbeta22.c2","sdbeta23.c2","sdbeta21.c3","sdbeta22.c3","sdbeta23.c3",
+                         "sdbeta3.c1","sdbeta3.c2","sdbeta3.c3","sdsigma.c1","sdsigma.c2","sdsigma.c3","sdvar.random.c1","sdvar.random.c2","sdvar.random.c3",
+                         "sdweipar1.c1","sdweipar2.c1","sdweipar1.c2","sdweipar2.c2","sdweipar1.c3","sdweipar2.c3","sdalpha.c1","sdalpha.c2","sdalpha.c3")
+    colnames(samplestmatrix)=c("ssdbeta11.c1","ssdbeta12.c1","ssdbeta11.c2","ssdbeta12.c2","ssdbeta21.c1","ssdbeta22.c1","ssdbeta23.c1", 
+                               "ssdbeta21.c2","ssdbeta22.c2","ssdbeta23.c2","ssdbeta21.c3","ssdbeta22.c3","ssdbeta23.c3",
+                               "ssdbeta3.c1","ssdbeta3.c2","ssdbeta3.c3","ssdsigma.c1","ssdsigma.c2","ssdsigma.c3","ssdvar.random.c1","ssdvar.random.c2","ssdvar.random.c3",
+                               "ssdweipar1.c1","ssdweipar2.c1","ssdweipar1.c2","ssdweipar2.c2","ssdweipar1.c3","ssdweipar2.c3","ssdalpha.c1","ssdalpha.c2","ssdalpha.c3")
+    colnames(biasmatrix)=c("bbeta11.c1","bbeta12.c1","bbeta11.c2","bbeta12.c2","bbeta21.c1","bbeta22.c1","bbeta23.c1", 
+                           "bbeta21.c2","bbeta22.c2","bbeta23.c2","bbeta21.c3","bbeta22.c3","bbeta23.c3",
+                           "bbeta3.c1","bbeta3.c2","bbeta3.c3","bsigma.c1","bsigma.c2","bsigma.c3","bvar.random.c1","bvar.random.c2","bvar.random.c3",
+                           "bweipar1.c1","bweipar2.c1","bweipar1.c2","bweipar2.c2","bweipar1.c3","bweipar2.c3","balpha.c1","balpha.c2","balpha.c3")
+    colnames(RMSEmatrix)=c("rmbeta11.c1","rmbeta12.c1","rmbeta11.c2","rmbeta12.c2","rmbeta21.c1","rmbeta22.c1","rmbeta23.c1", 
+                           "rmbeta21.c2","rmbeta22.c2","rmbeta23.c2","rmbeta21.c3","rmbeta22.c3","rmbeta23.c3",
+                           "rmbeta3.c1","rmbeta3.c2","rmbeta3.c3","rmsigma.c1","rmsigma.c2","rmsigma.c3","rmvar.random.c1","rmvar.random.c2","rmvar.random.c3",
+                           "rmweipar1.c1","rmweipar2.c1","rmweipar1.c2","rmweipar2.c2","rmweipar1.c3","rmweipar2.c3","rmalpha.c1","rmalpha.c2","rmalpha.c3")
+    colnames(CPmatrix)=c("cpbeta11.c1","cpbeta12.c1","cpbeta11.c2","cpbeta12.c2","cpbeta21.c1","cpbeta22.c1","cpbeta23.c1", 
+                         "cpbeta21.c2","cpbeta22.c2","cpbeta23.c2","cpbeta21.c3","cpbeta22.c3","cpbeta23.c3",
+                         "cpbeta3.c1","cpbeta3.c2","cpbeta3.c3","cpsigma.c1","cpsigma.c2","cpsigma.c3","cpvar.random.c1","cpvar.random.c2","cpvar.random.c3",
+                         "cpweipar1.c1","cpweipar2.c1","cpweipar1.c2","cpweipar2.c2","cpweipar1.c3","cpweipar2.c3","cpalpha.c1","cpalpha.c2","cpalpha.c3")
+    colnames(ECPmatrix)=c("ecpbeta11.c1","ecpbeta12.c1","ecpbeta11.c2","ecpbeta12.c2","ecpbeta21.c1","ecpbeta22.c1","ecpbeta23.c1", 
+                          "ecpbeta21.c2","ecpbeta22.c2","ecpbeta23.c2","ecpbeta21.c3","ecpbeta22.c3","ecpbeta23.c3",
+                          "ecpbeta3.c1","ecpbeta3.c2","ecpbeta3.c3","ecpsigma.c1","ecpsigma.c2","ecpsigma.c3","ecpvar.random.c1","ecpvar.random.c2","ecpvar.random.c3",
+                          "ecpweipar1.c1","ecpweipar2.c1","ecpweipar1.c2","ecpweipar2.c2","ecpweipar1.c3","ecpweipar2.c3","ecpalpha.c1","ecpalpha.c2","ecpalpha.c3")
+  }
+  while(k<=N)
+  {
+    i=i+1
+    time.cyci=system.time({
+    if(cls.num==1)
+    {
+    estGHOb=nlm(f=ad.Gau.qua.loglik.cls1,p=initpara,data=Jointdata[[i]],m=m,hessian=T,iterlim=1000)
+    }
+    if(cls.num==2)
+    {
+    estGHOb=nlm(f=ad.Gau.qua.loglik.cls2,p=initpara,data=Jointdata[[i]],m=m,hessian=T,iterlim=1000)
+    }
+    if(cls.num==3)
+    {
+      estGHOb=nlm(f=ad.Gau.qua.loglik.cls3,p=initpara,data=Jointdata[[i]],m=m,hessian=T,iterlim=1000)
+    }
+    })
+    if(is.positive.definite(estGHOb$hessian))  timek[k]=time.cyci[3]
+    if(is.positive.definite(estGHOb$hessian))
+    {
+      iter[k]=estGHOb$iter
+      code[k]=estGHOb$code
+      print(c(i,k,iter[k],code[k]))
+      estmatrix[k,]=estGHOb$estimate
+      sdmatrix[k,]=sqrt(diag(solve(estGHOb$hessian)))
+      gradmatrix[k,]=estGHOb$gradient
+      biasmatrix[k,]=estmatrix[k,]-truepara
+      logliki[k]=-estGHOb$minimum
+      datasetid=c(datasetid,i)
+      parcov[[k]]=solve(estGHOb$hessian)
+      k=k+1
+    }
+  }
+  samplestmatrix[1,]=apply(estmatrix, 2, sd)
+  RMSEmatrix[1,]=colMeans((estmatrix-matrix(rep(truepara,N),nrow=N,byrow=T))^2)^{0.5}
+  eupmatrix=estmatrix+matrix(rep(qnorm(0.975)*samplestmatrix,N),nrow=N,byrow=T)
+  elowmatrix=estmatrix-matrix(rep(qnorm(0.975)*samplestmatrix,N),nrow=N,byrow=T)
+  upmatrix=estmatrix+qnorm(0.975)*sdmatrix
+  lowmatrix=estmatrix-qnorm(0.975)*sdmatrix
+  for(j in 1:N)
+  {
+    ECPmatrix[j,]=as.numeric(elowmatrix[j,]<truepara&truepara<eupmatrix[j,])
+    CPmatrix[j,]=as.numeric(lowmatrix[j,]<truepara&truepara<upmatrix[j,])
+  }
+  results=list(gradmatrix,estmatrix,sdmatrix,parcov,colMeans(estmatrix),colMeans(sdmatrix),samplestmatrix,
+               colMeans(biasmatrix),RMSEmatrix,colMeans(ECPmatrix),colMeans(CPmatrix),logliki,i,datasetid,iter,
+               code,timek)
+  return(results)
+}
+
+
+
+#Maximising the log-likelihood by nlm Gaussian quadrature
+Gau.Est.JointLat.nlm=function(initpara,truepara,N,Jointdata,m,cls.num)
+{
+  paranum=length(truepara)
+  gradmatrix=matrix(0,nrow=N,ncol=paranum)
+  estmatrix=matrix(0,nrow=N,ncol=paranum)
+  sdmatrix=matrix(0,nrow=N,ncol=paranum)
+  samplestmatrix=matrix(0,nrow=1,ncol=paranum)
+  biasmatrix=matrix(0,nrow=N,ncol=paranum)
+  RMSEmatrix=matrix(0,nrow=1,ncol=paranum)
+  CPmatrix=matrix(0,nrow=N,ncol=paranum)
+  ECPmatrix=matrix(0,nrow=N,ncol=paranum)
+  i=0;k=1;logliki=0;datasetid=NULL;iter=0;parcov=NULL;code=0;timek=0
+  if(cls.num==1)
+  {
+    colnames(gradmatrix)=c("gbeta21","gbeta22","gbeta23", "gbeta3", "gsigma", "gvar.random","gweipar1","gweipar2","galpha")
+    colnames(estmatrix)=c("beta21","beta22","beta23", "beta3", "sigma", "var.random","weipar1","weipar2","alpha")
+    colnames(sdmatrix)=c("sdbeta21","sdbeta22","sdbeta23", "sdbeta3", "sdsigma","sdvar.random","sdweipar1","sdweipar2","sdalpha")
+    colnames(samplestmatrix)=c("ssdbeta21","ssdbeta22","ssdbeta23","ssdbeta3","ssdsigma","ssdvar.random",
+                               "ssdweipar1","ssdweipar2","ssdalpha")
+    colnames(biasmatrix)=c("bbeta21","bbeta22","bbeta23", "bbeta3", "bsigma", "bvar.random","bweipar1","bweipar2","balpha")
+    colnames(RMSEmatrix)=c("rmbeta21","rmbeta22","rmbeta23", "rmbeta3", "rmsigma","rmvar.random","rmweipar1","rmweipar2","rmalpha")
+    colnames(CPmatrix)=c("cpbeta21","cpbeta22","cpbeta23", "cpbeta3", "cpsigma", "cpvar.random","cpweipar1","cpweipar2","cpalpha")
+    colnames(ECPmatrix)=c("ecpbeta21","ecpbeta22","ecpbeta23", "ecpbeta3", "ecpsigma", "ecpvar.random","ecpweipar1","ecpweipar2",
+                          "ecpalpha")
+  }
+  if(cls.num==2)
+  {
+    colnames(gradmatrix)=c("gbeta11","gbeta12","gbeta21.c1","gbeta22.c1","gbeta23.c1", "gbeta21.c2","gbeta22.c2","gbeta23.c2",
+                           "gbeta3.c1","gbeta3.c2","gsigma.c1","gsigma.c2","gvar.random.c1","gvar.random.c2",
+                           "gweipar1.c1","gweipar2.c1","gweipar1.c2","gweipar2.c2","galpha.c1","galpha.c2")
+    colnames(estmatrix)=c("beta11","beta12","beta21.c1","beta22.c1","beta23.c1", "beta21.c2","beta22.c2","beta23.c2",
+                          "beta3.c1","beta3.c2","sigma.c1","sigma.c2","var.random.c1","var.random.c2",
+                          "weipar1.c1","weipar2.c1","weipar1.c2","weipar2.c2","alpha.c1","alpha.c2")
+    colnames(sdmatrix)=c("sdbeta11","sdbeta12","sdbeta21.c1","sdbeta22.c1","sdbeta23.c1", "sdbeta21.c2","sdbeta22.c2","sdbeta23.c2",
+                         "sdbeta3.c1","sdbeta3.c2","sdsigma.c1","sdsigma.c2","sdvar.random.c1","sdvar.random.c2",
+                         "sdweipar1.c1","sdweipar2.c1","sdweipar1.c2","sdweipar2.c2","sdalpha.c1","sdalpha.c2")
+    colnames(samplestmatrix)=c("ssdbeta11","ssdbeta12","ssdbeta21.c1","ssdbeta22.c1","ssdbeta23.c1", "ssdbeta21.c2","ssdbeta22.c2","ssdbeta23.c2",
+                               "ssdbeta3.c1","ssdbeta3.c2","ssdsigma.c1","ssdsigma.c2","ssdvar.random.c1","ssdvar.random.c2",
+                               "ssdweipar1.c1","ssdweipar2.c1","ssdweipar1.c2","ssdweipar2.c2","ssdalpha.c1","ssdalpha.c2")
+    colnames(biasmatrix)=c("bbeta11","bbeta12","bbeta21.c1","bbeta22.c1","bbeta23.c1", "bbeta21.c2","bbeta22.c2","bbeta23.c2",
+                           "bbeta3.c1","bbeta3.c2","bsigma.c1","bsigma.c2","bvar.random.c1","bvar.random.c2",
+                           "bweipar1.c1","bweipar2.c1","bweipar1.c2","bweipar2.c2","balpha.c1","balpha.c2")
+    colnames(RMSEmatrix)=c("rmbeta11","rmbeta12","rmbeta21.c1","rmbeta22.c1","rmbeta23.c1", "rmbeta21.c2","rmbeta22.c2","rmbeta23.c2",
+                           "rmbeta3.c1","rmbeta3.c2","rmsigma.c1","rmsigma.c2","rmvar.random.c1","rmvar.random.c2",
+                           "rmweipar1.c1","rmweipar2.c1","rmweipar1.c2","rmweipar2.c2","rmalpha.c1","rmalpha.c2")
+    colnames(CPmatrix)=c("cpbeta11","cpbeta12","cpbeta21.c1","cpbeta22.c1","cpbeta23.c1", "cpbeta21.c2","cpbeta22.c2","cpbeta23.c2",
+                         "cpbeta3.c1","cpbeta3.c2","cpsigma.c1","cpsigma.c2","cpvar.random.c1","cpvar.random.c2",
+                         "cpweipar1.c1","cpweipar2.c1","cpweipar1.c2","cpweipar2.c2","cpalpha.c1","cpalpha.c2")
+    colnames(ECPmatrix)=c("ecpbeta11","ecpbeta12","ecpbeta21.c1","ecpbeta22.c1","ecpbeta23.c1", "ecpbeta21.c2","ecpbeta22.c2","ecpbeta23.c2",
+                          "ecpbeta3.c1","ecpbeta3.c2","ecpsigma.c1","ecpsigma.c2","ecpvar.random.c1","ecpvar.random.c2",
+                          "ecpweipar1.c1","ecpweipar2.c1","ecpweipar1.c2","ecpweipar2.c2","ecpalpha.c1","ecpalpha.c2")
+  }
+  if(cls.num==3)
+  {
+    colnames(gradmatrix)=c("gbeta11.c1","gbeta12.c1","gbeta11.c2","gbeta12.c2","gbeta21.c1","gbeta22.c1","gbeta23.c1", "gbeta21.c2","gbeta22.c2","gbeta23.c2",
+                           "gbeta21.c3","gbeta22.c3","gbeta23.c3","gbeta3.c1","gbeta3.c2","gbeta3.c3","gsigma.c1","gsigma.c2","gsigma.c3",
+                           "gvar.random.c1","gvar.random.c2","gvar.random.c3","gweipar1.c1","gweipar2.c1",
+                           "gweipar1.c2","gweipar2.c2","gweipar1.c3","gweipar2.c3","galpha.c1","galpha.c2","galpha.c3")
+    colnames(estmatrix)=c("beta11.c1","beta12.c1","beta11.c2","beta12.c2","beta21.c1","beta22.c1","beta23.c1", 
+                          "beta21.c2","beta22.c2","beta23.c2","beta21.c3","beta22.c3","beta23.c3",
+                          "beta3.c1","beta3.c2","beta3.c3","sigma.c1","sigma.c2","sigma.c3","var.random.c1","var.random.c2","var.random.c3",
+                          "weipar1.c1","weipar2.c1","weipar1.c2","weipar2.c2","weipar1.c3","weipar2.c3","alpha.c1","alpha.c2","alpha.c3")
+    colnames(sdmatrix)=c("sdbeta11.c1","sdbeta12.c1","sdbeta11.c2","sdbeta12.c2","sdbeta21.c1","sdbeta22.c1","sdbeta23.c1", 
+                         "sdbeta21.c2","sdbeta22.c2","sdbeta23.c2","sdbeta21.c3","sdbeta22.c3","sdbeta23.c3",
+                         "sdbeta3.c1","sdbeta3.c2","sdbeta3.c3","sdsigma.c1","sdsigma.c2","sdsigma.c3","sdvar.random.c1","sdvar.random.c2","sdvar.random.c3",
+                         "sdweipar1.c1","sdweipar2.c1","sdweipar1.c2","sdweipar2.c2","sdweipar1.c3","sdweipar2.c3","sdalpha.c1","sdalpha.c2","sdalpha.c3")
+    colnames(samplestmatrix)=c("ssdbeta11.c1","ssdbeta12.c1","ssdbeta11.c2","ssdbeta12.c2","ssdbeta21.c1","ssdbeta22.c1","ssdbeta23.c1", 
+                               "ssdbeta21.c2","ssdbeta22.c2","ssdbeta23.c2","ssdbeta21.c3","ssdbeta22.c3","ssdbeta23.c3",
+                               "ssdbeta3.c1","ssdbeta3.c2","ssdbeta3.c3","ssdsigma.c1","ssdsigma.c2","ssdsigma.c3","ssdvar.random.c1","ssdvar.random.c2","ssdvar.random.c3",
+                               "ssdweipar1.c1","ssdweipar2.c1","ssdweipar1.c2","ssdweipar2.c2","ssdweipar1.c3","ssdweipar2.c3","ssdalpha.c1","ssdalpha.c2","ssdalpha.c3")
+    colnames(biasmatrix)=c("bbeta11.c1","bbeta12.c1","bbeta11.c2","bbeta12.c2","bbeta21.c1","bbeta22.c1","bbeta23.c1", 
+                           "bbeta21.c2","bbeta22.c2","bbeta23.c2","bbeta21.c3","bbeta22.c3","bbeta23.c3",
+                           "bbeta3.c1","bbeta3.c2","bbeta3.c3","bsigma.c1","bsigma.c2","bsigma.c3","bvar.random.c1","bvar.random.c2","bvar.random.c3",
+                           "bweipar1.c1","bweipar2.c1","bweipar1.c2","bweipar2.c2","bweipar1.c3","bweipar2.c3","balpha.c1","balpha.c2","balpha.c3")
+    colnames(RMSEmatrix)=c("rmbeta11.c1","rmbeta12.c1","rmbeta11.c2","rmbeta12.c2","rmbeta21.c1","rmbeta22.c1","rmbeta23.c1", 
+                           "rmbeta21.c2","rmbeta22.c2","rmbeta23.c2","rmbeta21.c3","rmbeta22.c3","rmbeta23.c3",
+                           "rmbeta3.c1","rmbeta3.c2","rmbeta3.c3","rmsigma.c1","rmsigma.c2","rmsigma.c3","rmvar.random.c1","rmvar.random.c2","rmvar.random.c3",
+                           "rmweipar1.c1","rmweipar2.c1","rmweipar1.c2","rmweipar2.c2","rmweipar1.c3","rmweipar2.c3","rmalpha.c1","rmalpha.c2","rmalpha.c3")
+    colnames(CPmatrix)=c("cpbeta11.c1","cpbeta12.c1","cpbeta11.c2","cpbeta12.c2","cpbeta21.c1","cpbeta22.c1","cpbeta23.c1", 
+                         "cpbeta21.c2","cpbeta22.c2","cpbeta23.c2","cpbeta21.c3","cpbeta22.c3","cpbeta23.c3",
+                         "cpbeta3.c1","cpbeta3.c2","cpbeta3.c3","cpsigma.c1","cpsigma.c2","cpsigma.c3","cpvar.random.c1","cpvar.random.c2","cpvar.random.c3",
+                         "cpweipar1.c1","cpweipar2.c1","cpweipar1.c2","cpweipar2.c2","cpweipar1.c3","cpweipar2.c3","cpalpha.c1","cpalpha.c2","cpalpha.c3")
+    colnames(ECPmatrix)=c("ecpbeta11.c1","ecpbeta12.c1","ecpbeta11.c2","ecpbeta12.c2","ecpbeta21.c1","ecpbeta22.c1","ecpbeta23.c1", 
+                          "ecpbeta21.c2","ecpbeta22.c2","ecpbeta23.c2","ecpbeta21.c3","ecpbeta22.c3","ecpbeta23.c3",
+                          "ecpbeta3.c1","ecpbeta3.c2","ecpbeta3.c3","ecpsigma.c1","ecpsigma.c2","ecpsigma.c3","ecpvar.random.c1","ecpvar.random.c2","ecpvar.random.c3",
+                          "ecpweipar1.c1","ecpweipar2.c1","ecpweipar1.c2","ecpweipar2.c2","ecpweipar1.c3","ecpweipar2.c3","ecpalpha.c1","ecpalpha.c2","ecpalpha.c3")
+  }
+  while(k<=N)
+  {
+    i=i+1
+    time.cyci=system.time({
+    if(cls.num==1)
+    {
+      estGHOb=nlm(f=Gau.qua.loglik.cls1,p=initpara,data=Jointdata[[i]],m=m,hessian=T,iterlim=1000)
+    }
+    if(cls.num==2)
+    {
+      estGHOb=nlm(f=Gau.qua.loglik.cls2,p=initpara,data=Jointdata[[i]],m=m,hessian=T,iterlim=1000)
+    }
+    if(cls.num==3)
+    {
+      estGHOb=nlm(f=Gau.qua.loglik.cls3,p=initpara,data=Jointdata[[i]],m=m,hessian=T,iterlim=1000)
+    }
+    })
+    if(is.positive.definite(estGHOb$hessian))  timek[k]=time.cyci[3]
+    if(is.positive.definite(estGHOb$hessian))
+    {
+      estmatrix[k,]=estGHOb$estimate
+      sdmatrix[k,]=sqrt(diag(solve(estGHOb$hessian)))
+      gradmatrix[k,]=estGHOb$gradient
+      biasmatrix[k,]=estmatrix[k,]-truepara
+      logliki[k]=-estGHOb$minimum
+      iter[k]=estGHOb$iter
+      code[k]=estGHOb$code
+      print(c(i,k,iter[k],code[k]))
+      datasetid=c(datasetid,i)
+      parcov[[k]]=solve(estGHOb$hessian)
+      k=k+1
+    }
+  }
+  samplestmatrix[1,]=apply(estmatrix, 2, sd)
+  RMSEmatrix[1,]=colMeans((estmatrix-matrix(rep(truepara,N),nrow=N,byrow=T))^2)^{0.5}
+  eupmatrix=estmatrix+matrix(rep(qnorm(0.975)*samplestmatrix,N),nrow=N,byrow=T)
+  elowmatrix=estmatrix-matrix(rep(qnorm(0.975)*samplestmatrix,N),nrow=N,byrow=T)
+  upmatrix=estmatrix+qnorm(0.975)*sdmatrix
+  lowmatrix=estmatrix-qnorm(0.975)*sdmatrix
+  for(j in 1:N)
+  {
+    ECPmatrix[j,]=as.numeric(elowmatrix[j,]<truepara&truepara<eupmatrix[j,])
+    CPmatrix[j,]=as.numeric(lowmatrix[j,]<truepara&truepara<upmatrix[j,])
+  }
+  results=list(gradmatrix,estmatrix,sdmatrix,parcov,colMeans(estmatrix),colMeans(sdmatrix),samplestmatrix,
+               colMeans(biasmatrix),RMSEmatrix,colMeans(ECPmatrix),colMeans(CPmatrix),logliki,i,datasetid,iter,
+               code,timek)
+  return(results)
+}
